@@ -133,6 +133,31 @@ jobs:
           print("Selected the vendor 5.10 two-argument avc_ss_reset API for SELINUX_POLICY_INSTEAD_SELINUX_SS")
           PY
 
+      - name: Adapt BakaSU SELinux policyload API for Nothing 5.10
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("KernelSU/kernel/selinux/rules.c")
+          source = path.read_text()
+          old = "    selinux_status_update_policyload(0);"
+          new = """#ifdef SELINUX_POLICY_INSTEAD_SELINUX_SS
+              selinux_status_update_policyload(&selinux_state, 0);
+          #else
+              selinux_status_update_policyload(0);
+          #endif"""
+          if source.count(old) == 1:
+              source = source.replace(old, new, 1)
+          elif "selinux_status_update_policyload(&selinux_state, 0);" in source:
+              print("Nothing 5.10 policyload state argument is already present")
+          else:
+              raise SystemExit("Could not identify BakaSU policyload API call")
+          path.write_text(source)
+          print("Applied Nothing 5.10 SELinux policyload API compatibility")
+          PY
+
       - name: Fix BakaSU disabled-preinit stub for void manual hook
         run: |
           python3 - <<'PY'
@@ -606,7 +631,7 @@ jobs:
           CONFIG_KSU_SUSFS_SUS_MAP=y
           EOF
           scripts/kconfig/merge_config.sh -m -O out out/.config out/bakasu-susfs.config
-          yes "" | make O=out oldconfig
+          make O=out olddefconfig
 
           grep -q '^CONFIG_MODULES=y$' out/.config
           grep -q '^CONFIG_CNSS2=m$' out/.config
