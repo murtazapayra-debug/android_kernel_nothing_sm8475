@@ -1,0 +1,304 @@
+name: Pong BakaSU Manual Hook build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - pong-bakasu-manual
+    paths:
+      - '.github/workflows/pong-bakasu-manual.yml'
+      - 'arch/arm64/configs/gki_defconfig'
+      - 'arch/arm64/configs/vendor/waipio_GKI.config'
+      - 'fs/stat.c'
+      - 'fs/exec.c'
+      - 'fs/open.c'
+      - 'kernel/reboot.c'
+      - 'drivers/Makefile'
+      - 'drivers/Kconfig'
+
+permissions:
+  contents: read
+
+jobs:
+  bakasu-manual-build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      OUT_DIR: out
+      BAKASU_COMMIT: 516d3e87fbc986ccefdde2c2765f1700612441a9
+    steps:
+      - name: Checkout clean Nothing stock baseline
+        uses: actions/checkout@v4
+        with:
+          ref: pong-bakasu-manual
+          fetch-depth: 1
+
+      - name: Verify stock source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v \".\" p \".\" s}' Makefile)"
+          test "$VERSION" = "5.10.252"
+          test -f arch/arm64/configs/gki_defconfig
+          test -f arch/arm64/configs/vendor/waipio_GKI.config
+          test -f build.config.msm.waipio
+          echo "Verified Nothing stock kernel $VERSION"
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache clang-14 lld-14 llvm-14 \
+            flex git curl libelf-dev libssl-dev libncurses-dev python3 python-is-python3 \
+            device-tree-compiler dwarves gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Integrate pinned BakaSU source
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/${BAKASU_COMMIT}/kernel/setup.sh" -o setup-bakasu.sh
+          bash setup-bakasu.sh "$BAKASU_COMMIT"
+          test -L drivers/kernelsu
+          test -s KernelSU/kernel/Kconfig
+          git -C KernelSU rev-parse HEAD
+
+      - name: Adapt BakaSU SELinux helpers to Nothing 5.10 API
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("KernelSU/kernel/feature/selinux_hide.c")
+          s = p.read_text()
+          s, avc = re.subn(
+              r"^#define ksu_avc_has_perm_compat\(\.\.\.\) avc_has_perm\(&selinux_state, __VA_ARGS__\)$",
+              "#define ksu_avc_has_perm_compat(...) avc_has_perm(__VA_ARGS__)",
+              s, flags=re.M)
+          s, bounded = re.subn(
+              r"^#define ksu_security_bounded_transition_compat\(\.\.\.\) security_bounded_transition\(&selinux_state, __VA_ARGS__\)$",
+              "#define ksu_security_bounded_transition_compat(...) security_bounded_transition(__VA_ARGS__)",
+              s, flags=re.M)
+          s, sidtab = re.subn(
+              r"sidtab_sid2str_get\(sidtab, entry, scontext, scontext_len\)",
+              "sidtab_sid2str_get(sidtab, entry, scontext, scontext_len, true)", s)
+          if (avc, bounded, sidtab) != (1, 1, 1):
+              raise SystemExit(f"Unexpected BakaSU SELinux API patterns: avc={avc}, bounded={bounded}, sidtab={sidtab}")
+          p.write_text(s)
+
+          p = Path("KernelSU/kernel/selinux/rules.c")
+          s = p.read_text()
+          old = "#if ((!defined(KSU_COMPAT_USE_SELINUX_STATE)) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))"
+          new = old[:-1] + " || defined(SELINUX_POLICY_INSTEAD_SELINUX_SS))"
+          n = s.count(old)
+          if n != 2:
+              raise SystemExit(f"Expected 2 AVC reset guards, got {n}")
+          p.write_text(s.replace(old, new))
+
+          p = Path("KernelSU/kernel/preinit/preinit.h")
+          s = p.read_text()
+          old = """static inline void ksu_preinit_handle_execve_manual(const char **filename, struct user_arg_ptr *argv)
+          {
+              return false;
+          }"""
+          new = """static inline void ksu_preinit_handle_execve_manual(const char **filename, struct user_arg_ptr *argv)
+          {
+              return;
+          }"""
+          if s.count(old) != 1:
+              raise SystemExit("Expected disabled manual-preinit stub was not found")
+          p.write_text(s.replace(old, new))
+          print("Applied the three vendor-5.10 BakaSU compatibility adjustments")
+          PY
+
+      - name: Add BakaSU manual syscall hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def once(path, old, new, label):
+              p = Path(path)
+              s = p.read_text()
+              n = s.count(old)
+              if n != 1:
+                  raise SystemExit(f"{label}: expected one anchor in {path}, found {n}")
+              p.write_text(s.replace(old, new, 1))
+
+          once("fs/stat.c",
+               "SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,",
+               """#ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+          extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
+          #endif
+
+          SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,""",
+               "stat hook declarations")
+          once("fs/stat.c",
+               "\terror = vfs_fstatat(dfd, filename, &stat, flag);",
+               """#ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_stat(&dfd, &filename, &flag);
+          #endif
+          \terror = vfs_fstatat(dfd, filename, &stat, flag);""",
+               "newfstatat hook")
+          once("fs/stat.c",
+               """\tif (!error)
+          \t\terror = cp_new_stat(&stat, statbuf);""",
+               """\tif (!error) {
+          \t\terror = cp_new_stat(&stat, statbuf);
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \t\tif (!error)
+          \t\t\tksu_handle_newfstat_ret(&fd, &statbuf);
+          #endif
+          \t}""",
+               "newfstat return hook")
+
+          once("fs/exec.c",
+               "static int do_execveat_common(int fd, struct filename *filename,",
+               """#ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);
+          extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags, int *retval);
+          #endif
+
+          static int do_execveat_common(int fd, struct filename *filename,""",
+               "exec hook declarations")
+          once("fs/exec.c",
+               """\tif (IS_ERR(filename))
+          \t\treturn PTR_ERR(filename);
+
+          \t/*""",
+               """\tif (IS_ERR(filename))
+          \t\treturn PTR_ERR(filename);
+
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+          #endif
+
+          \t/*""",
+               "pre-exec hook")
+          once("fs/exec.c",
+               """out_ret:
+          \tputname(filename);""",
+               """out_ret:
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);
+          #endif
+          \tputname(filename);""",
+               "post-exec hook")
+
+          once("fs/open.c",
+               "SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)",
+               """#ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *__unused_flags);
+          #endif
+
+          SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)""",
+               "faccessat hook declarations")
+          once("fs/open.c",
+               """SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+          {
+          \treturn do_faccessat(dfd, filename, mode, 0);""",
+               """SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+          {
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_faccessat(&dfd, &filename, &mode, NULL);
+          #endif
+          \treturn do_faccessat(dfd, filename, mode, 0);""",
+               "faccessat hook")
+
+          once("kernel/reboot.c",
+               "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,",
+               """#ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
+          #endif
+
+          SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,""",
+               "reboot hook declarations")
+          once("kernel/reboot.c",
+               """\tint ret = 0;
+
+          \t/* We only trust the superuser with rebooting the system. */""",
+               """\tint ret = 0;
+
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
+          #endif
+
+          \t/* We only trust the superuser with rebooting the system. */""",
+               "reboot hook")
+
+          print("Inserted and validated BakaSU manual hooks in stat, exec, open, and reboot paths")
+          PY
+
+      - name: Configure Waipio GKI with BakaSU manual hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR"
+          make O="$OUT_DIR" ARCH=arm64 LLVM=-14 LLVM_IAS=1 gki_defconfig
+          scripts/kconfig/merge_config.sh -m -O "$OUT_DIR" \
+            "$OUT_DIR/.config" arch/arm64/configs/vendor/waipio_GKI.config
+          cat > "$OUT_DIR/bakasu.config" <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          EOF
+          scripts/kconfig/merge_config.sh -m -O "$OUT_DIR" "$OUT_DIR/.config" "$OUT_DIR/bakasu.config"
+          make O="$OUT_DIR" ARCH=arm64 LLVM=-14 LLVM_IAS=1 olddefconfig
+          grep -q '^CONFIG_KSU=y$' "$OUT_DIR/.config"
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' "$OUT_DIR/.config"
+          grep -q '^CONFIG_KALLSYMS_ALL=y$' "$OUT_DIR/.config"
+          ! grep -q '^CONFIG_KSU_TRACEPOINT_HOOK=y$' "$OUT_DIR/.config"
+          cp "$OUT_DIR/.config" "$OUT_DIR/bakasu-manual.config"
+
+      - name: Install kernel UAPI headers for BakaSU preinit
+        shell: bash
+        run: |
+          set -euo pipefail
+          make O="$OUT_DIR" ARCH=arm64 LLVM=-14 LLVM_IAS=1 headers_install INSTALL_HDR_PATH="$OUT_DIR/usr"
+          test -f "$OUT_DIR/usr/include/linux/unistd.h"
+
+      - name: Build BakaSU kernel, modules, and device trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" O="$OUT_DIR" ARCH=arm64 SUBARCH=arm64 \
+            CROSS_COMPILE=aarch64-linux-gnu- CC=clang-14 LD=ld.lld-14 \
+            LLVM= LLVM_IAS=1 HOSTCC=gcc HOSTCXX=g++ \
+            Image modules dtbs V=1 2>&1 | tee "$OUT_DIR/build.log"
+
+      - name: Validate BakaSU outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$OUT_DIR/arch/arm64/boot/Image"
+          test -s "$OUT_DIR/vmlinux"
+          test -s "$OUT_DIR/System.map"
+          test -s "$OUT_DIR/modules.builtin"
+          find "$OUT_DIR/arch/arm64/boot/dts" -type f -name '*.dtb' -print -quit | grep -q .
+          grep -q '^CONFIG_KSU=y$' "$OUT_DIR/.config"
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' "$OUT_DIR/.config"
+          sha256sum "$OUT_DIR/arch/arm64/boot/Image" | tee "$OUT_DIR/Image.sha256"
+
+      - name: Upload BakaSU build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pong-bakasu-manual-5.10.252-${{ github.sha }}
+          path: |
+            out/arch/arm64/boot/Image
+            out/arch/arm64/boot/dts/**/*.dtb
+            out/vmlinux
+            out/System.map
+            out/modules.builtin
+            out/bakasu-manual.config
+            out/build.log
+            out/Image.sha256
+          if-no-files-found: warn
+          retention-days: 7
