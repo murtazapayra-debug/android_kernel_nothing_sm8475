@@ -95,15 +95,15 @@ jobs:
           s = p.read_text()
           s, avc = re.subn(
               r"^#define ksu_avc_has_perm_compat\(\.\.\.\) avc_has_perm\(&selinux_state, __VA_ARGS__\)$",
-              "#define ksu_avc_has_perm_compat(...) avc_has_perm(__VA_ARGS__)",
+              "#define ksu_avc_has_perm_compat(...) avc_has_perm(&selinux_state, __VA_ARGS__)",
               s, flags=re.M)
           s, bounded = re.subn(
               r"^#define ksu_security_bounded_transition_compat\(\.\.\.\) security_bounded_transition\(&selinux_state, __VA_ARGS__\)$",
-              "#define ksu_security_bounded_transition_compat(...) security_bounded_transition(__VA_ARGS__)",
+              "#define ksu_security_bounded_transition_compat(...) security_bounded_transition(&selinux_state, __VA_ARGS__)",
               s, flags=re.M)
           s, sidtab = re.subn(
               r"sidtab_sid2str_get\(sidtab, entry, scontext, scontext_len\)",
-              "sidtab_sid2str_get(sidtab, entry, scontext, scontext_len, true)", s)
+              "sidtab_sid2str_get(sidtab, entry, scontext, scontext_len)", s)
           if (avc, bounded, sidtab) != (1, 1, 1):
               raise SystemExit(f"Unexpected BakaSU SELinux API patterns: avc={avc}, bounded={bounded}, sidtab={sidtab}")
           p.write_text(s)
