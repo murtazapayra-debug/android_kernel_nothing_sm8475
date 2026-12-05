@@ -146,7 +146,7 @@ jobs:
               start = s.find(function_start)
               if start < 0:
                   raise SystemExit(f"{label}: function start not found in {path}")
-              end = s.find("\\n}", start)
+              end = s.find("\n}", start)
               if end < 0:
                   raise SystemExit(f"{label}: function end not found in {path}")
               block = s[start:end + 2]
@@ -157,23 +157,23 @@ jobs:
 
           once_in_function("fs/stat.c",
                "SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,",
-               "\\terror = vfs_fstatat(dfd, filename, &stat, flag);",
+               "\terror = vfs_fstatat(dfd, filename, &stat, flag);",
                """#ifdef CONFIG_KSU_MANUAL_HOOK
-          \\tksu_handle_stat(&dfd, &filename, &flag);
+          \tksu_handle_stat(&dfd, &filename, &flag);
           #endif
-          \\terror = vfs_fstatat(dfd, filename, &stat, flag);""",
+          \terror = vfs_fstatat(dfd, filename, &stat, flag);""",
                "newfstatat hook")
           once_in_function("fs/stat.c",
                "SYSCALL_DEFINE2(newfstat, unsigned int, fd, struct stat __user *, statbuf)",
-               """\\tif (!error)
-          \\t\\terror = cp_new_stat(&stat, statbuf);""",
-               """\\tif (!error) {
-          \\t\\terror = cp_new_stat(&stat, statbuf);
+               """\tif (!error)
+          \t\terror = cp_new_stat(&stat, statbuf);""",
+               """\tif (!error) {
+          \t\terror = cp_new_stat(&stat, statbuf);
           #ifdef CONFIG_KSU_MANUAL_HOOK
-          \\t\\tif (!error)
-          \\t\\t\\tksu_handle_newfstat_ret(&fd, &statbuf);
+          \t\tif (!error)
+          \t\t\tksu_handle_newfstat_ret(&fd, &statbuf);
           #endif
-          \\t}""",
+          \t}""",
                "newfstat return hook")
 
           once("fs/exec.c",
