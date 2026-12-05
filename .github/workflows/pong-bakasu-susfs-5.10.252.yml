@@ -1,0 +1,782 @@
+name: Pong stock 5.10.252 BakaSU + SUSFS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - pong-5.10.252-bakasu-susfs
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Pong kernel with BakaSU + SUSFS
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          ref: pong-5.10.252-bakasu-susfs
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Verify Nothing stock 5.10.252 baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v "." p "." s}' Makefile)"
+          test "$VERSION" = "5.10.252"
+          test -f arch/arm64/configs/gki_defconfig
+          test -f arch/arm64/configs/vendor/waipio_GKI.config
+          test -f build.config.msm.waipio
+          echo "Verified Nothing stock Waipio kernel $VERSION at $(git rev-parse HEAD)"
+
+      - name: Restore LLVM toolchain cache
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/llvm
+          key: llvm-22.1.0-ubuntu-22.04-x86_64
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-clang-22.1.0-${{ hashFiles('Makefile', 'arch/arm64/configs/gki_defconfig', 'arch/arm64/configs/vendor/waipio_GKI.config') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-clang-22.1.0-${{ hashFiles('Makefile', 'arch/arm64/configs/gki_defconfig', 'arch/arm64/configs/vendor/waipio_GKI.config') }}-
+            ccache-${{ runner.os }}-clang-22.1.0-
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git gnupg gperf \
+            libncurses5-dev libssl-dev libxml2 libxml2-utils lzop rsync \
+            schedtool squashfs-tools xsltproc zip zlib1g-dev python3 \
+            libelf-dev lz4 cpio fakeroot dwarves p7zip-full binutils-aarch64-linux-gnu
+
+      - name: Install LLVM 22.1.0
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/llvm"
+          curl -fL --retry 3 https://www.kernel.org/pub/tools/llvm/files/llvm-22.1.0-x86_64.tar.gz -o llvm.tar.gz
+          tar -xzf llvm.tar.gz -C "$HOME/llvm" --strip-components=1
+          rm llvm.tar.gz
+
+      - name: Configure cached LLVM path
+        run: |
+          test -x "$HOME/llvm/bin/clang"
+          echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
+          echo "LLVM_PATH=$HOME/llvm/bin/" >> "$GITHUB_ENV"
+
+      - name: Integrate pinned BakaSU source
+        run: |
+          curl -fLSs https://raw.githubusercontent.com/Baka-SU/BakaSU/516d3e87fbc986ccefdde2c2765f1700612441a9/kernel/setup.sh -o setup-bakasu.sh
+          bash setup-bakasu.sh 516d3e87fbc986ccefdde2c2765f1700612441a9
+
+      - name: Verify BakaSU SELinux helper API compatibility
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source_path = Path("KernelSU/kernel/feature/selinux_hide.c")
+          source = source_path.read_text()
+
+          # This kernel's actual headers require selinux_state for both APIs.
+          # Preserve BakaSU's stateful compatibility wrappers on Linux 5.10.
+          required = {
+              "AVC permission wrapper": "#define ksu_avc_has_perm_compat(...) avc_has_perm(&selinux_state, __VA_ARGS__)",
+              "bounded transition wrapper": "#define ksu_security_bounded_transition_compat(...) security_bounded_transition(&selinux_state, __VA_ARGS__)",
+              "SID string cache call": "sidtab_sid2str_get(sidtab, entry, scontext, scontext_len)",
+          }
+          for label, text in required.items():
+              if source.count(text) != 1:
+                  raise SystemExit(f"Unexpected BakaSU {label}; expected exactly one stateful/four-argument form")
+          if "sidtab_sid2str_get(sidtab, entry, scontext, scontext_len, true)" in source:
+              raise SystemExit("Incorrect five-argument sidtab_sid2str_get call detected")
+          print("Verified BakaSU stateful SELinux wrappers and vendor four-argument SID cache API")
+          PY
+
+      - name: Preserve BakaSU vendor SELinux AVC reset API
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          rules = Path("KernelSU/kernel/selinux/rules.c")
+          source = rules.read_text()
+          old = "#if ((!defined(KSU_COMPAT_USE_SELINUX_STATE)) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))"
+          new = "#if ((!defined(KSU_COMPAT_USE_SELINUX_STATE) && !defined(SELINUX_POLICY_INSTEAD_SELINUX_SS)) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))"
+          count = source.count(old)
+          if count != 2:
+              raise SystemExit(f"Expected 2 upstream AVC reset guards, found {count}")
+          source = source.replace(old, new)
+          if source.count("avc_ss_reset(avc, 0);") != 1:
+              raise SystemExit("Expected exactly one vendor two-argument AVC reset call")
+          if source.count("avc_ss_reset(0);") != 1:
+              raise SystemExit("Expected exactly one upstream one-argument call in the alternate branch")
+          rules.write_text(source)
+          print("Selected the vendor 5.10 two-argument avc_ss_reset API for SELINUX_POLICY_INSTEAD_SELINUX_SS")
+          PY
+
+      - name: Fix BakaSU disabled-preinit stub for void manual hook
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          header = Path("KernelSU/kernel/preinit/preinit.h")
+          source = header.read_text()
+          old = """static inline void ksu_preinit_handle_execve_manual(const char **filename, struct user_arg_ptr *argv)
+          {
+              return false;
+          }"""
+          new = """static inline void ksu_preinit_handle_execve_manual(const char **filename, struct user_arg_ptr *argv)
+          {
+              return;
+          }"""
+          if source.count(old) != 1:
+              raise SystemExit("Expected BakaSU manual-preinit stub was not found exactly once")
+          header.write_text(source.replace(old, new))
+          print("Fixed disabled-preinit void stub")
+          PY
+
+      - name: Disable BakaSU preinit runner for vendor execveat compatibility
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("KernelSU/kernel/preinit/preinit.c")
+          source = path.read_text()
+          old = "static bool ksu_preinit_enabled = true;"
+          new = "static bool ksu_preinit_enabled = false;"
+          count = source.count(old)
+          if count != 1:
+              raise SystemExit(f"Expected one BakaSU preinit default, found {count}")
+          path.write_text(source.replace(old, new))
+          print("Disabled optional BakaSU preinit runner by default for this vendor execveat path")
+          PY
+
+      - name: Fetch Android 12 5.10 SUSFS implementation
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          PATCH="susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
+          test -s "$PATCH"
+          test -s susfs4ksu/kernel_patches/fs/susfs.c
+          test -s susfs4ksu/kernel_patches/include/linux/susfs.h
+          test -s susfs4ksu/kernel_patches/include/linux/susfs_def.h
+          echo "SUSFS source revision: $(git -C susfs4ksu rev-parse HEAD)"
+
+      - name: Apply SUSFS kernel patches
+        run: |
+          set -euo pipefail
+          cp susfs4ksu/kernel_patches/fs/susfs.c fs/
+          cp susfs4ksu/kernel_patches/include/linux/susfs.h include/linux/
+          cp susfs4ksu/kernel_patches/include/linux/susfs_def.h include/linux/
+          PATCH="susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
+          echo "Applying Android 12 / Linux 5.10 SUSFS patch to Nothing stock 5.10.252."
+          set +e
+          patch --batch --fuzz=3 -p1 < "$PATCH"
+          PATCH_STATUS=$?
+          set -e
+          if [ "$PATCH_STATUS" -ne 0 ]; then
+            echo "Upstream patch has a known vendor SELinux AVC hunk mismatch; validating and applying that hunk manually."
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          avc = Path("security/selinux/avc.c")
+          source = avc.read_text()
+          old = '''\trc = security_sid_to_context_stack(sad->tsid, &scontext,
+          \t\t\t\t     &scontext_len);
+          \tif (rc)
+          \t\taudit_log_format(ab, " tsid=%d", sad->tsid);
+          \telse
+          \t\taudit_log_format(ab, " tcontext=%s", scontext);
+
+          \taudit_log_format(ab, " tclass=%s", secclass_map[sad->tclass-1].name);'''
+          new = '''\trc = security_sid_to_context_stack(sad->tsid, &scontext,
+          \t\t\t\t     &scontext_len);
+          # SUSFS AVC-log spoofing for the vendor tree's stack-based SID API.
+          # The upstream patch uses security_sid_to_context(sad->state, ...),
+          # which is not the API exposed by this NothingOS 5.10 source.
+          #ifdef_placeholder
+          if (unlikely(sad->tsid == susfs_ksu_sid && susfs_is_avc_log_spoofing_enabled)) {
+          \tif (rc)
+          \t\taudit_log_format(ab, " tsid=%d", susfs_kernel_sid);
+          \telse
+          \t\taudit_log_format(ab, " tcontext=%s", "u:r:kernel:s0");
+          \tgoto bypass_orig_flow;
+          }
+          #endif_placeholder
+          \tif (rc)
+          \t\taudit_log_format(ab, " tsid=%d", sad->tsid);
+          \telse
+          \t\taudit_log_format(ab, " tcontext=%s", scontext);
+
+          #ifdef_placeholder
+          bypass_orig_flow:
+          #endif_placeholder
+          \taudit_log_format(ab, " tclass=%s", secclass_map[sad->tclass-1].name);'''
+          match_count = source.count(old)
+          if match_count == 1:
+              # Arter97's AVC callback uses the vendor stack-based SID API.
+              new = new.replace("#ifdef_placeholder", "#ifdef CONFIG_KSU_SUSFS").replace("#endif_placeholder", "#endif")
+              avc.write_text(source.replace(old, new))
+              print("Applied vendor-compatible SUSFS AVC spoofing hook")
+          elif "susfs_ksu_sid" in source and "susfs_is_avc_log_spoofing_enabled" in source:
+              # On the Nothing stock tree, the upstream SUSFS patch can apply
+              # its AVC hunk directly. In that case the Arter97 fallback block
+              # is no longer present and must not be applied a second time.
+              print("SUSFS AVC spoofing hunk is already present; skipped Arter97-only fallback")
+          else:
+              raise SystemExit(
+                  "SUSFS AVC hunk is neither already applied nor compatible with "
+                  f"the Arter97 fallback (legacy block matches={match_count})"
+              )
+          PY
+
+          # The SUSFS patch updates these helpers to the per-state SELinux API.
+          # Some vendor callsites are not covered by upstream hunks; add the
+          # global vendor state only where it is missing. Never strip it from
+          # calls that already use the new signatures.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          selinux_sources = list(Path("security/selinux").rglob("*.c"))
+          context_added = bounded_added = 0
+          for path in selinux_sources:
+              source = path.read_text()
+              source, ctx = re.subn(
+                  r'(?<!susfs_)security_context_to_sid_force\((?!\s*(?:&selinux_state\s*,|struct\s+selinux_state\b))',
+                  'security_context_to_sid_force(&selinux_state, ',
+                  source,
+              )
+              source, bounded = re.subn(
+                  r'(?<!susfs_)security_bounded_transition\((?!\s*(?:&selinux_state\s*,|struct\s+selinux_state\b))',
+                  'security_bounded_transition(&selinux_state, ',
+                  source,
+              )
+              context_added += ctx
+              bounded_added += bounded
+              if ctx or bounded:
+                  path.write_text(source)
+          # SUSFS may already have converted every callsite. Zero additions
+          # is valid; only malformed function definitions must be avoided.
+          print(
+              f"SELinux state callsite adaptation complete: "
+              f"context={context_added}, bounded={bounded_added}"
+          )
+
+          # This stock tree uses a heap-allocated linux_binprm pointer in
+          # do_execveat_common; keep free_bprm(bprm), not &bprm.
+          path = Path("fs/exec.c")
+          source = path.read_text()
+          begin = source.index("static int do_execveat_common(")
+          finish = source.index(chr(10) + "int kernel_execve(", begin)
+          function = source[begin:finish]
+          if function.count("free_bprm(bprm);") != 2 or "&bprm" in function:
+              raise SystemExit("Unexpected stock do_execveat_common bprm cleanup form")
+          print("Verified stock do_execveat_common uses pointer-based free_bprm(bprm).")
+
+          # The vendor SELinux filesystem uses the global selinux_state and
+          # legacy three-argument SID conversion API. Upstream SUSFS assumes
+          # the newer per-filesystem state member and four-argument API.
+          selinuxfs = Path("security/selinux/selinuxfs.c")
+          source = selinuxfs.read_text()
+          source, state_count = re.subn(
+              r"struct selinux_state \*state = fsi->state;",
+              "struct selinux_state *state = &selinux_state;",
+              source,
+          )
+          source, sid_count = re.subn(
+              r"security_sid_to_context\(state,\s*",
+              "security_sid_to_context(&selinux_state, ",
+              source,
+          )
+          # Mark retained fsi declarations maybe-unused without inserting
+          # statements that violate this kernel's declaration ordering rules.
+          source, fsi_count = re.subn(
+              r"(?m)^(\s*struct selinux_fs_info \*fsi)(\s*=)",
+              r"\1 __maybe_unused\2",
+              source,
+          )
+          # The two upstream handlers no longer need the per-superblock
+          # selinux_fs_info pointer after switching to the vendor global state.
+          # The upstream SUSFS patch adds this state binding in multiple
+          # selinuxfs handlers. Keep each fsi pointer declaration: vendor
+          # handlers may still use fsi for other per-superblock fields.
+          if state_count < 1 or sid_count < 1:
+              raise SystemExit(
+                  f"Missing SUSFS selinuxfs API adaptations: "
+                  f"state={state_count}, sid={sid_count}"
+              )
+          selinuxfs.write_text(source)
+          print(f"Adapted vendor selinuxfs API: state={state_count}, sid={sid_count}, fsi={fsi_count}")
+
+          # Nothing stock already uses the per-state SELinux APIs in
+          # status.c and services.c. Do not rewrite these state arguments.
+
+          # These helpers are only referenced by optional SUS_SU code, which
+          # is intentionally disabled in this BakaSU configuration.
+          susfs = Path("fs/susfs.c")
+          source = susfs.read_text()
+          source, switch_count = re.subn(
+              r"(?m)^static struct cred \*susfs_switch_to_ksu_domain\(",
+              "static __maybe_unused struct cred *susfs_switch_to_ksu_domain(",
+              source,
+          )
+          source, restore_count = re.subn(
+              r"(?m)^static void susfs_restore_creds\(",
+              "static __maybe_unused void susfs_restore_creds(",
+              source,
+          )
+          if switch_count != 1 or restore_count != 1:
+              raise SystemExit(
+                  f"Unexpected optional SUSFS helper declarations: "
+                  f"switch={switch_count}, restore={restore_count}"
+              )
+          susfs.write_text(source)
+          print("Marked optional SUS_SU credential helpers as maybe-unused")
+          PY
+
+          rm -f security/selinux/avc.c.rej
+          grep -q 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' fs/Makefile
+          test -s fs/susfs.c
+          test -s include/linux/susfs.h
+          test -s include/linux/susfs_def.h
+          if find . -name '*.rej' -print -quit | grep -q .; then
+            echo "::error::SUSFS patch left rejected hunks after vendor adaptation."
+            find . -name '*.rej' -print
+            exit 1
+          fi
+          test "$PATCH_STATUS" -eq 0 || echo "Known AVC hunk was applied by the compatibility step."
+
+      - name: Enable BakaSU hook callsites for SUSFS inline mode
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def insert_once(source, anchor, addition, description):
+              count = source.count(anchor)
+              if count != 1:
+                  raise SystemExit(f"Could not locate unique {description}: {count}")
+              return source.replace(anchor, addition, 1)
+
+          # Do not use a broad symbol-presence test here: SUSFS itself
+          # references execveat-related symbols. Check each BakaSU callsite
+          # and declaration independently so a partial patch is repaired.
+          exec_path = Path("fs/exec.c")
+          source = exec_path.read_text()
+
+          if "extern int ksu_handle_execveat(" not in source:
+              anchor = "#include <linux/spinlock.h>\n"
+              addition = """#include <linux/spinlock.h>
+
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
+                                         void *argv, void *envp, int *flags);
+          extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,
+                                              void *argv, void *envp, int *flags,
+                                              int *retval);
+          #endif
+          """
+              source = insert_once(source, anchor, addition, "fs/exec.c include anchor")
+
+          if "extern int ksu_handle_post_execveat(" not in source:
+              declaration_start = source.find("extern int ksu_handle_execveat(")
+              if declaration_start < 0:
+                  raise SystemExit("Missing primary BakaSU exec hook declaration")
+              declaration_end = source.find(";", declaration_start)
+              if declaration_end < 0:
+                  raise SystemExit("Unterminated primary BakaSU exec hook declaration")
+              post_declaration = """
+          extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,
+                                              void *argv, void *envp, int *flags,
+                                              int *retval);"""
+              source = source[:declaration_end + 1] + post_declaration + source[declaration_end + 1:]
+
+          entry = """\tif (IS_ERR(filename))
+          \t\treturn PTR_ERR(filename);
+          """
+          if "ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);" not in source:
+              hook = entry + """
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+          #endif
+          """
+              source = insert_once(source, entry, hook, "do_execveat_common entry")
+
+          if "ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);" not in source:
+              # Select the cleanup label immediately before kernel_execve.
+              # This avoids assumptions about the exact function signature.
+              function_end = source.index("int kernel_execve(")
+              exit_pos = source.rfind("out_ret:", 0, function_end)
+              if exit_pos < 0:
+                  raise SystemExit("Could not locate do_execveat_common cleanup label")
+              tail = source[exit_pos:function_end]
+              exit_anchor = """out_ret:
+          \tputname(filename);
+          \treturn retval;
+          """
+              exit_hook = """out_ret:
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);
+          #endif
+          \tputname(filename);
+          \treturn retval;
+          """
+              tail = insert_once(tail, exit_anchor, exit_hook, "do_execveat_common exit")
+              source = source[:exit_pos] + tail + source[function_end:]
+          exec_path.write_text(source)
+
+          reboot_path = Path("kernel/reboot.c")
+          source = reboot_path.read_text()
+          if "extern int ksu_handle_sys_reboot(" not in source:
+              anchor = "#include <linux/uaccess.h>\n"
+              addition = """#include <linux/uaccess.h>
+
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_sys_reboot(int magic1, int magic2,
+                                           unsigned int cmd, void __user **arg);
+          #endif
+          """
+              source = insert_once(source, anchor, addition, "kernel/reboot.c include anchor")
+
+          if "ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);" not in source:
+              anchor = """\tint ret = 0;
+
+          \t/* We only trust the superuser with rebooting the system. */
+          """
+              addition = """\tint ret = 0;
+
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
+          #endif
+
+          \t/* We only trust the superuser with rebooting the system. */
+          """
+              source = insert_once(source, anchor, addition, "reboot syscall entry")
+          reboot_path.write_text(source)
+
+          # Validate actual declarations and callsites, not a fixed number of
+          # preprocessor guards: the upstream SUSFS patch can add its own.
+          for name, required in {
+              "fs/exec.c": (
+                  "extern int ksu_handle_execveat(",
+                  "ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);",
+                  "ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);",
+              ),
+              "kernel/reboot.c": (
+                  "extern int ksu_handle_sys_reboot(",
+                  "ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);",
+              ),
+          }.items():
+              path = Path(name)
+              source = path.read_text()
+              for symbol in required:
+                  if symbol not in source:
+                      raise SystemExit(f"{name}: missing required BakaSU hook: {symbol}")
+              source = source.replace(
+                  "#ifdef CONFIG_KSU_MANUAL_HOOK",
+                  "#if defined(CONFIG_KSU_MANUAL_HOOK) || defined(CONFIG_KSU_SUSFS)"
+              )
+              path.write_text(source)
+              print(f"{name}: verified required BakaSU hooks for SUSFS mode")
+
+          checker = Path("KernelSU/kernel/tools/inline_hook_check.mk")
+          source = checker.read_text()
+          old = 'grep -wq "CONFIG_KSU_MANUAL_HOOK" $(1)'
+          new = 'grep -Fq "#ifdef CONFIG_KSU_MANUAL_HOOK" $(1)'
+          if source.count(old) != 1:
+              raise SystemExit("Could not uniquely locate BakaSU manual-guard warning check")
+          source = source.replace(old, new)
+          for filename in ("fs/open.c", "fs/stat.c"):
+              guard = f'$(eval $(call check_ksu_manual_guard,$(srctree)/{filename}))'
+              if source.count(guard) != 1:
+                  raise SystemExit(f"Could not uniquely locate {filename} manual-guard check")
+              source = source.replace(guard, f"# {filename} legacy Manual Hook guard is intentional with SUSFS")
+          checker.write_text(source)
+          print("Updated BakaSU checker for intentional legacy open/stat guards")
+          PY
+
+      - name: Remove unavailable scheduler feature toggle from stock WALT
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("kernel/sched/walt/walt.c")
+          source = path.read_text()
+          start = source.index("static void walt_init(struct work_struct *work)")
+          end = source.index("static DECLARE_WORK(&", start) if "static DECLARE_WORK(&" in source[start:] else source.index("static DECLARE_WORK(walt_init_work", start)
+          function = source[start:end]
+
+          declaration = "\tint i;\n"
+          block = """\ti = match_string(sched_feat_names, __SCHED_FEAT_NR, "TTWU_QUEUE");
+          \tif (i >= 0) {
+          \t\tstatic_key_disable(&sched_feat_keys[i]);
+          \t\tsysctl_sched_features &= ~(1UL << i);
+          \t}
+          """
+          if function.count(declaration) != 1:
+              raise SystemExit("Expected exactly one WALT local scheduler-feature index")
+          if function.count(block) != 1:
+              raise SystemExit("Expected exactly one incompatible TTWU_QUEUE feature toggle")
+          function = function.replace(declaration, "", 1).replace(block, "", 1)
+          path.write_text(source[:start] + function + source[end:])
+          print("Removed stock WALT references to unavailable sched_feat_* symbols")
+          PY
+
+      - name: Fix legacy slot status prototype for modern Clang
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("drivers/misc/slot_status.c")
+          s = p.read_text()
+          old = "static int slot_parse_dt()"
+          if s.count(old) != 1:
+              raise SystemExit("Expected one legacy slot_parse_dt declaration")
+          p.write_text(s.replace(old, "static int slot_parse_dt(void)", 1))
+          print("Fixed slot_parse_dt strict-prototype warning.")
+          PY
+
+      - name: Verify LLVM toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "$HOME/llvm/bin/clang"
+          command -v clang
+          clang --version | head -n 1
+          echo "LLVM_PATH=$LLVM_PATH"
+
+      - name: Configure stock Waipio GKI with BakaSU + SUSFS
+        shell: bash
+        env:
+          ARCH: arm64
+          SUBARCH: arm64
+          LLVM: "1"
+          LLVM_IAS: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          make O=out gki_defconfig
+          scripts/kconfig/merge_config.sh -m -O out \
+            out/.config arch/arm64/configs/vendor/waipio_GKI.config
+          cat > out/bakasu-susfs.config <<'EOF'
+          CONFIG_LOCALVERSION="-Pong-B4.1-261014-1615-5.10.252-BakaSU-SUSFS"
+          CONFIG_LOCALVERSION_AUTO=n
+          CONFIG_MODULES=y
+          CONFIG_SECURITY=y
+          CONFIG_SECURITY_NETWORK=y
+          CONFIG_AUDIT=y
+          CONFIG_NET=y
+          CONFIG_INET=y
+          CONFIG_SECURITY_SELINUX=y
+          CONFIG_SECURITY_SELINUX_SIDTAB_HASH_BITS=9
+          CONFIG_SECURITY_SELINUX_SID2STR_CACHE_SIZE=256
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          EOF
+          scripts/kconfig/merge_config.sh -m -O out out/.config out/bakasu-susfs.config
+          yes "" | make O=out oldconfig
+
+          grep -q '^CONFIG_MODULES=y$' out/.config
+          grep -q '^CONFIG_CNSS2=m$' out/.config
+          grep -q '^CONFIG_ICNSS2=m$' out/.config
+          grep -q '^CONFIG_QCOM_SOC_SLEEP_STATS=m$' out/.config
+          grep -q '^CONFIG_QCOM_SUBSYSTEM_SLEEP_STATS=m$' out/.config
+          grep -q '^CONFIG_MHI_BUS=m$' out/.config
+          grep -q '^CONFIG_MHI_NETDEV=m$' out/.config
+          grep -q '^CONFIG_SECURITY_SELINUX=y$' out/.config
+          grep -q '^CONFIG_KSU=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_PATH=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_MOUNT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_KSTAT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SPOOF_UNAME=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_OPEN_REDIRECT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_MAP=y$' out/.config
+          ! grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' out/.config
+          ! grep -q '^CONFIG_KSU_TRACEPOINT_HOOK=y$' out/.config
+          ! grep -q '^CONFIG_KSU_SUSFS_SUS_SU=y$' out/.config
+          cp out/.config out/bakasu-susfs-final.config
+      - name: Install kernel UAPI headers for BakaSU preinit
+        env:
+          ARCH: arm64
+          SUBARCH: arm64
+          LLVM: "1"
+          LLVM_IAS: "1"
+        run: |
+          make O=out headers_install INSTALL_HDR_PATH=out/usr
+          test -f out/usr/include/linux/unistd.h
+
+      - name: Build kernel Image.gz
+        env:
+          ARCH: arm64
+          SUBARCH: arm64
+          LLVM: "1"
+          LLVM_IAS: "1"
+          CROSS_COMPILE: aarch64-linux-gnu-
+          CC: ccache clang
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPILERCHECK: content
+          CCACHE_BASEDIR: ${{ github.workspace }}
+        run: |
+          ccache --zero-stats
+          ccache --show-config
+          # Build SELinux's small host generator explicitly. The vendor Kbuild
+          # tree does not reliably descend into scripts/selinux/genheaders
+          # before BakaSU objects include security.h.
+          mkdir -p out/security/selinux
+          gcc -Iinclude/uapi -Iinclude -Isecurity/selinux/include \
+            scripts/selinux/genheaders/genheaders.c -o out/genheaders
+          test -x out/genheaders
+          out/genheaders out/security/selinux/flask.h out/security/selinux/av_permissions.h
+          test -s out/security/selinux/flask.h
+          test -s out/security/selinux/av_permissions.h
+          # Make the generated SELinux headers visible to BakaSU translation units.
+          set -euo pipefail
+          make -j"$(nproc --all)" O=out KCFLAGS="-I$(pwd)/out/security/selinux" Image.gz modules dtbs 2>&1 | tee out/build.log
+          test -s out/arch/arm64/boot/Image.gz
+          gzip -dc out/arch/arm64/boot/Image.gz | strings | grep -m1 'Linux version 5.10.252-'
+          ccache --show-stats
+
+      - name: Package kernel into matching stock boot image
+        env:
+          ARCH: arm64
+        run: |
+          set -euo pipefail
+
+          STOCK_ARCHIVE="Pong_B4.1-261014-1615-image-boot.7z"
+          STOCK_URL="https://github.com/spike0en/nothing_archive/releases/download/Pong_B4.1-261014-1615/${STOCK_ARCHIVE}"
+          WORKDIR="$RUNNER_TEMP/pong-boot-package"
+          mkdir -p "$WORKDIR/stock"
+
+          # SHA-256 digest published for this exact immutable release asset.
+          # Pin it directly: the release hash manifest does not contain the
+          # archive filename in the format assumed by the previous grep.
+          STOCK_SHA256="8c0d9260e92a5df32e083e113113b790b127764ee2e95ddce77ebb4d0c6ab33e"
+          curl -fL --retry 3 "$STOCK_URL" -o "$WORKDIR/$STOCK_ARCHIVE"
+          echo "$STOCK_SHA256  $WORKDIR/$STOCK_ARCHIVE" | sha256sum -c -
+
+          7z x -y "$WORKDIR/$STOCK_ARCHIVE" -o"$WORKDIR/stock" >/dev/null
+          STOCK_BOOT="$(find "$WORKDIR/stock" -type f -name boot.img -print -quit)"
+          test -n "$STOCK_BOOT"
+          test -s "$STOCK_BOOT"
+          STOCK_BOOT_SHA256="$(sha256sum "$STOCK_BOOT" | awk '{print $1}')"
+          test "$STOCK_BOOT_SHA256" = "e241eb6ad81fbf6212f604554457f6c241ae9442adfafa327166f46325466ae9"
+          echo "Verified stock boot image matches the user's uploaded B4.1 boot.img."
+
+          # Use pinned AOSP/LineageOS boot-image utilities to retain stock
+          # command line, OS version, patch level, header and ramdisk settings.
+          git clone --quiet https://github.com/LineageOS/android_system_tools_mkbootimg.git "$WORKDIR/mkbootimg-tools"
+          git -C "$WORKDIR/mkbootimg-tools" checkout --quiet 808ecd09666ffe0ff5800f02af693abce56eb395
+
+          python3 "$WORKDIR/mkbootimg-tools/unpack_bootimg.py" \
+            --boot_img "$STOCK_BOOT" \
+            --out "$WORKDIR/stock-unpacked" \
+            --format info | tee "$WORKDIR/stock-boot-info.txt"
+
+          HEADER_VERSION="$(awk -F': ' '/boot image header version:/ {print $2}' "$WORKDIR/stock-boot-info.txt")"
+          case "$HEADER_VERSION" in
+            3|4) ;;
+            *) echo "Unsupported stock boot header version: $HEADER_VERSION"; exit 1 ;;
+          esac
+
+                    # The stock GKI boot signature is for VTS certification,
+          # not device-specific bootloader verification.
+          # A modified kernel cannot retain the original signature.
+          if [ "$HEADER_VERSION" = "4" ]; then
+            SIGNATURE_SIZE="$(awk -F': ' '/boot.img signature size:/ {print $2}' "$WORKDIR/stock-boot-info.txt")"
+            echo "Stock GKI boot signature: ${SIGNATURE_SIZE} bytes"
+            echo "The modified test image will be packaged without the stale GKI signature."
+          fi
+
+          # Replace only the boot partition's kernel payload. Keep the original
+          # stock ramdisk and all metadata extracted from this exact release.
+          cp out/arch/arm64/boot/Image.gz "$WORKDIR/stock-unpacked/kernel"
+          # Generate the mkbootimg argument list into a second directory
+          # so the first extraction (and its original ramdisk) stays intact.
+          python3 "$WORKDIR/mkbootimg-tools/unpack_bootimg.py" \
+            --boot_img "$STOCK_BOOT" \
+            --out "$WORKDIR/mkbootimg-inputs" \
+            --format mkbootimg -0 > "$WORKDIR/mkbootimg-args.bin"
+          cp out/arch/arm64/boot/Image.gz "$WORKDIR/mkbootimg-inputs/kernel"
+
+          mapfile -d '' -t MKBOOTIMG_ARGS < "$WORKDIR/mkbootimg-args.bin"
+          python3 "$WORKDIR/mkbootimg-tools/mkbootimg.py" \
+            "${MKBOOTIMG_ARGS[@]}" \
+            --output "$GITHUB_WORKSPACE/boot-pong-b4.1-261014-1615-bakasu-susfs-5.10.252.img"
+
+          # Independently unpack the result and verify the kernel, ramdisk,
+          # header, OS version, patch level and kernel command line.
+          python3 "$WORKDIR/mkbootimg-tools/unpack_bootimg.py" \
+            --boot_img "$GITHUB_WORKSPACE/boot-pong-b4.1-261014-1615-bakasu-susfs-5.10.252.img" \
+            --out "$WORKDIR/repacked-unpacked" \
+            --format info | tee "$WORKDIR/repacked-boot-info.txt"
+
+          cmp out/arch/arm64/boot/Image.gz "$WORKDIR/repacked-unpacked/kernel"
+          # Verify that the output does not contain a stale GKI signature.
+          if [ "$HEADER_VERSION" = "4" ]; then
+            OUTPUT_SIGNATURE_SIZE="$(awk -F': ' '/boot.img signature size:/ {print $2}' "$WORKDIR/repacked-boot-info.txt")"
+            test "$OUTPUT_SIGNATURE_SIZE" = "0"
+            echo "Verified: output boot signature size is 0."
+          fi
+          cmp "$WORKDIR/stock-unpacked/ramdisk" "$WORKDIR/repacked-unpacked/ramdisk"
+
+          for field in "os version" "os patch level" "boot image header version" "command line args"; do
+            grep -F "$field:" "$WORKDIR/stock-boot-info.txt" > "$WORKDIR/stock-field.txt"
+            grep -F "$field:" "$WORKDIR/repacked-boot-info.txt" > "$WORKDIR/repacked-field.txt"
+            cmp "$WORKDIR/stock-field.txt" "$WORKDIR/repacked-field.txt"
+          done
+
+          BOOT_SIZE="$(stat -c %s "$GITHUB_WORKSPACE/boot-pong-b4.1-261014-1615-bakasu-susfs-5.10.252.img")"
+          test "$BOOT_SIZE" -le 134217728
+          sha256sum "$GITHUB_WORKSPACE/boot-pong-b4.1-261014-1615-bakasu-susfs-5.10.252.img" \
+            > "$GITHUB_WORKSPACE/boot-pong-b4.1-261014-1615-bakasu-susfs-5.10.252.img.sha256"
+
+      - name: Upload kernel and test boot image
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pong-BakaSU-SUSFS-5.10.252-B4.1-261014-1615-TEST-ONLY
+          path: |
+            boot-pong-b4.1-261014-1615-bakasu-susfs-5.10.252.img
+            boot-pong-b4.1-261014-1615-bakasu-susfs-5.10.252.img.sha256
+            out/arch/arm64/boot/Image.gz
+            out/arch/arm64/boot/dts/**/*.dtb
+            out/**/*.ko
+            out/modules.builtin
+            out/.config
+            out/bakasu-susfs-final.config
+            out/build.log
+          retention-days: 7
