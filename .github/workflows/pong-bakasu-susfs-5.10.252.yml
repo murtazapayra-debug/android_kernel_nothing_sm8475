@@ -582,6 +582,22 @@ jobs:
           print("Fixed slot_parse_dt strict-prototype warning.")
           PY
 
+      - name: Fix minidump log offset declaration for Clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("drivers/soc/qcom/minidump_log.c")
+          source = path.read_text()
+          old = "static md_align_offset;"
+          new = "static int md_align_offset;"
+          if source.count(old) != 1:
+              raise SystemExit("Expected exactly one untyped md_align_offset declaration")
+          path.write_text(source.replace(old, new, 1))
+          print("Fixed md_align_offset to its intended integer type")
+          PY
+
       - name: Verify LLVM toolchain
         shell: bash
         run: |
