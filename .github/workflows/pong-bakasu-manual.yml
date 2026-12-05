@@ -117,6 +117,20 @@ jobs:
               raise SystemExit(f"Expected 2 AVC reset guards, got {n}")
           p.write_text(s.replace(old, new))
 
+          # Nothing's 5.10 vendor SELinux status API takes selinux_state.
+          p = Path("KernelSU/kernel/selinux/rules.c")
+          s = p.read_text()
+          old_status = "    selinux_status_update_policyload(0);"
+          new_status = """#ifdef SELINUX_POLICY_INSTEAD_SELINUX_SS
+              selinux_status_update_policyload(&selinux_state, 0);
+          #else
+              selinux_status_update_policyload(0);
+          #endif"""
+          n = s.count(old_status)
+          if n != 1:
+              raise SystemExit(f"Expected one policyload status call, got {n}")
+          p.write_text(s.replace(old_status, new_status, 1))
+
           p = Path("KernelSU/kernel/preinit/preinit.h")
           s = p.read_text()
           old = """static inline void ksu_preinit_handle_execve_manual(const char **filename, struct user_arg_ptr *argv)
