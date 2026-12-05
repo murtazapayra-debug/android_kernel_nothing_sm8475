@@ -39,7 +39,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v \".\" p \".\" s}' Makefile)"
+          VERSION="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v "." p "." s}' Makefile)"
           test "$VERSION" = "5.10.252"
           test -f arch/arm64/configs/gki_defconfig
           test -f arch/arm64/configs/vendor/waipio_GKI.config
