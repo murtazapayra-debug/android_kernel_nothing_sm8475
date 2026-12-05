@@ -45,13 +45,6 @@ jobs:
           test -f build.config.msm.waipio
           echo "Verified Nothing stock Waipio kernel $VERSION at $(git rev-parse HEAD)"
 
-      - name: Restore LLVM toolchain cache
-        id: llvm-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/llvm
-          key: llvm-22.1.0-ubuntu-22.04-x86_64
-
       - name: Restore ccache
         uses: actions/cache@v4
         with:
@@ -67,22 +60,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ccache curl flex git gnupg gperf \
             libncurses5-dev libssl-dev libxml2 libxml2-utils lzop rsync \
-            schedtool squashfs-tools xsltproc zip zlib1g-dev python3 \
-            libelf-dev lz4 cpio fakeroot dwarves p7zip-full binutils-aarch64-linux-gnu
-
-      - name: Install LLVM 22.1.0
-        if: steps.llvm-cache.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p "$HOME/llvm"
-          curl -fL --retry 3 https://www.kernel.org/pub/tools/llvm/files/llvm-22.1.0-x86_64.tar.gz -o llvm.tar.gz
-          tar -xzf llvm.tar.gz -C "$HOME/llvm" --strip-components=1
-          rm llvm.tar.gz
-
-      - name: Configure cached LLVM path
-        run: |
-          test -x "$HOME/llvm/bin/clang"
-          echo "$HOME/llvm/bin" >> "$GITHUB_PATH"
-          echo "LLVM_PATH=$HOME/llvm/bin/" >> "$GITHUB_ENV"
+            schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 \
+            libelf-dev lz4 cpio fakeroot dwarves p7zip-full binutils-aarch64-linux-gnu \
+            clang-14 lld-14 llvm-14 device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
       - name: Integrate pinned BakaSU source
         run: |
@@ -542,86 +522,14 @@ jobs:
           print("Updated BakaSU checker for intentional legacy open/stat guards")
           PY
 
-      - name: Remove unavailable scheduler feature toggle from stock WALT
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          path = Path("kernel/sched/walt/walt.c")
-          source = path.read_text()
-          start = source.index("static void walt_init(struct work_struct *work)")
-          end = source.index("static DECLARE_WORK(&", start) if "static DECLARE_WORK(&" in source[start:] else source.index("static DECLARE_WORK(walt_init_work", start)
-          function = source[start:end]
-
-          declaration = "\tint i;\n"
-          block = """\ti = match_string(sched_feat_names, __SCHED_FEAT_NR, "TTWU_QUEUE");
-          \tif (i >= 0) {
-          \t\tstatic_key_disable(&sched_feat_keys[i]);
-          \t\tsysctl_sched_features &= ~(1UL << i);
-          \t}
-          """
-          if function.count(declaration) != 1:
-              raise SystemExit("Expected exactly one WALT local scheduler-feature index")
-          if function.count(block) != 1:
-              raise SystemExit("Expected exactly one incompatible TTWU_QUEUE feature toggle")
-          function = function.replace(declaration, "", 1).replace(block, "", 1)
-          path.write_text(source[:start] + function + source[end:])
-          print("Removed stock WALT references to unavailable sched_feat_* symbols")
-          PY
-
-      - name: Fix legacy slot status prototype for modern Clang
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("drivers/misc/slot_status.c")
-          s = p.read_text()
-          old = "static int slot_parse_dt()"
-          if s.count(old) != 1:
-              raise SystemExit("Expected one legacy slot_parse_dt declaration")
-          p.write_text(s.replace(old, "static int slot_parse_dt(void)", 1))
-          print("Fixed slot_parse_dt strict-prototype warning.")
-          PY
-
-      - name: Fix minidump log offset declaration for Clang
+      - name: Verify stock-compatible LLVM 14 toolchain
         shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path("drivers/soc/qcom/minidump_log.c")
-          source = path.read_text()
-          old = "static md_align_offset;"
-          new = "static int md_align_offset;"
-          if source.count(old) != 1:
-              raise SystemExit("Expected exactly one untyped md_align_offset declaration")
-          path.write_text(source.replace(old, new, 1))
-          print("Fixed md_align_offset to its intended integer type")
-          PY
-
-      - name: Initialize CPU voltage cooling OPP pointers
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path("drivers/thermal/qcom/cpu_voltage_cooling.c")
-          source = path.read_text()
-          old = "struct limits_freq_table *cpu1_freq_table, *cpu2_freq_table;"
-          new = "struct limits_freq_table *cpu1_freq_table = NULL, *cpu2_freq_table = NULL;"
-          if source.count(old) != 1:
-              raise SystemExit("Expected one uninitialized CPU OPP table pointer declaration")
-          path.write_text(source.replace(old, new, 1))
-          print("Initialized both OPP table pointers; error cleanup can safely kfree(NULL)")
-          PY
-
-      - name: Verify LLVM toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -x "$HOME/llvm/bin/clang"
-          command -v clang
-          clang --version | head -n 1
-          echo "LLVM_PATH=$LLVM_PATH"
+          clang-14 --version | head -n 1
+          ld.lld-14 --version | head -n 1
+          command -v clang-14
+          command -v ld.lld-14
 
       - name: Configure stock Waipio GKI with BakaSU + SUSFS
         shell: bash
@@ -633,7 +541,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          make O=out gki_defconfig
+          make O=out ARCH=arm64 LLVM=-14 LLVM_IAS=1 gki_defconfig
           scripts/kconfig/merge_config.sh -m -O out \
             out/.config arch/arm64/configs/vendor/waipio_GKI.config
           cat > out/bakasu-susfs.config <<'EOF'
@@ -663,7 +571,7 @@ jobs:
           CONFIG_KSU_SUSFS_SUS_MAP=y
           EOF
           scripts/kconfig/merge_config.sh -m -O out out/.config out/bakasu-susfs.config
-          make O=out olddefconfig
+          make O=out ARCH=arm64 LLVM=-14 LLVM_IAS=1 olddefconfig
 
           grep -q '^CONFIG_MODULES=y$' out/.config
           grep -q '^CONFIG_CNSS2=m$' out/.config
@@ -700,10 +608,13 @@ jobs:
         env:
           ARCH: arm64
           SUBARCH: arm64
-          LLVM: "1"
+          LLVM: ""
           LLVM_IAS: "1"
           CROSS_COMPILE: aarch64-linux-gnu-
-          CC: ccache clang
+          CC: "ccache clang-14"
+          LD: ld.lld-14
+          HOSTCC: gcc
+          HOSTCXX: g++
           CCACHE_DIR: ${{ runner.temp }}/ccache
           CCACHE_MAXSIZE: 4G
           CCACHE_COMPILERCHECK: content
@@ -723,7 +634,12 @@ jobs:
           test -s out/security/selinux/av_permissions.h
           # Make the generated SELinux headers visible to BakaSU translation units.
           set -euo pipefail
-          make -j"$(nproc --all)" O=out KCFLAGS="-I$(pwd)/out/security/selinux" Image.gz modules dtbs 2>&1 | tee out/build.log
+          if make -j"$(nproc)" O=out KCFLAGS="-I$(pwd)/out/security/selinux" Image.gz modules dtbs > out/build.log 2>&1; then
+            tail -n 120 out/build.log
+          else
+            tail -n 240 out/build.log
+            exit 1
+          fi
           test -s out/arch/arm64/boot/Image.gz
           gzip -dc out/arch/arm64/boot/Image.gz | strings | grep -m1 'Linux version 5.10.252-'
           ccache --show-stats
