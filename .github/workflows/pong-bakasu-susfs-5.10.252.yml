@@ -16,17 +16,6 @@ jobs:
     timeout-minutes: 180
 
     steps:
-      - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
-
       - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
@@ -636,10 +625,13 @@ jobs:
           test -s out/security/selinux/av_permissions.h
           # Make the generated SELinux headers visible to BakaSU translation units.
           set -euo pipefail
-          if make -j"$(nproc)" O=out KCFLAGS="-I$(pwd)/out/security/selinux" Image.gz modules dtbs > out/build.log 2>&1; then
+          if make -j"$(nproc)" O=out KCFLAGS="-I$(pwd)/out/security/selinux" Image.gz > out/build.log 2>&1; then
             tail -n 120 out/build.log
           else
-            tail -n 240 out/build.log
+            echo "---- compiler/linker diagnostics ----"
+            grep -nE '(^| )error:|fatal error|Error [0-9]|No such file|No rule|undefined reference|Killed|ld.lld:|clang:' out/build.log | tail -n 120 || true
+            echo "---- final build log lines ----"
+            tail -n 180 out/build.log
             exit 1
           fi
           test -s out/arch/arm64/boot/Image.gz
@@ -741,6 +733,7 @@ jobs:
             > "$GITHUB_WORKSPACE/boot-pong-b4.1-261014-1615-bakasu-susfs-5.10.252.img.sha256"
 
       - name: Upload kernel and test boot image
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Pong-BakaSU-SUSFS-5.10.252-B4.1-261014-1615-TEST-ONLY
@@ -748,9 +741,6 @@ jobs:
             boot-pong-b4.1-261014-1615-bakasu-susfs-5.10.252.img
             boot-pong-b4.1-261014-1615-bakasu-susfs-5.10.252.img.sha256
             out/arch/arm64/boot/Image.gz
-            out/arch/arm64/boot/dts/**/*.dtb
-            out/**/*.ko
-            out/modules.builtin
             out/.config
             out/bakasu-susfs-final.config
             out/build.log
