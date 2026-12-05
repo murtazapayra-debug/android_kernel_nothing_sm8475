@@ -418,12 +418,12 @@ static ssize_t out_mode_store(struct device *dev,
 			      const char *buf, size_t size)
 {
 	struct tmc_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	char str[11] = "";
+	char str[10] = "";
 	int ret;
 
-	if (strlen(buf) >= 10)
+	if (strlen(buf) >= sizeof(str))
 		return -EINVAL;
-	if (sscanf(buf, "%10s", str) != 1)
+	if (sscanf(buf, "%9s", str) != 1)
 		return -EINVAL;
 
 	ret = tmc_etr_switch_mode(drvdata, str);
