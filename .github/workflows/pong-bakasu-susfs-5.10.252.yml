@@ -170,6 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           git clone --depth=1 --branch gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          test "$(git -C susfs4ksu rev-parse HEAD)" = "088fd87d11809bc732c9d3d11f16b05af2c26b85"
           PATCH="susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
           test -s "$PATCH"
           test -s susfs4ksu/kernel_patches/fs/susfs.c
@@ -183,6 +184,17 @@ jobs:
           cp susfs4ksu/kernel_patches/fs/susfs.c fs/
           cp susfs4ksu/kernel_patches/include/linux/susfs.h include/linux/
           cp susfs4ksu/kernel_patches/include/linux/susfs_def.h include/linux/
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("fs/susfs.c")
+          source = path.read_text()
+          old = "spoofed_nlink: '%u', spoofed_size: '%u',"
+          new = "spoofed_nlink: '%u', spoofed_size: '%lld',"
+          if source.count(old) != 2:
+              raise SystemExit(f"Expected two SUSFS size format strings; found {source.count(old)}")
+          path.write_text(source.replace(old, new))
+          print("Fixed SUSFS loff_t spoofed_size log format (%u -> %lld)")
+          PY
           PATCH="susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch"
           echo "Applying Android 12 / Linux 5.10 SUSFS patch to Nothing stock 5.10.252."
           set +e
