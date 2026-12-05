@@ -8,6 +8,7 @@ on:
       - 'arch/arm64/boot/dts/vendor/qcom/Makefile'
       - 'drivers/input/touchscreen/goodix_berlin_driver/goodix_brl_hw.c'
       - 'drivers/input/touchscreen/goodix_berlin_driver/goodix_ts_inspect.c'
+      - 'drivers/hwtracing/coresight/coresight-tmc-core.c'
     branches:
       - pong-bakasu-susfs
 
