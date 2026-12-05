@@ -63,6 +63,8 @@ jobs:
             schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 \
             libelf-dev lz4 cpio fakeroot dwarves p7zip-full binutils-aarch64-linux-gnu \
             clang-14 lld-14 llvm-14 device-tree-compiler gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          sudo ln -sf /usr/bin/ld.lld-14 /usr/local/bin/ld.lld
+          command -v ld.lld
 
       - name: Integrate pinned BakaSU source
         run: |
@@ -536,7 +538,7 @@ jobs:
         env:
           ARCH: arm64
           SUBARCH: arm64
-          LLVM: "1"
+          LLVM: "-14"
           LLVM_IAS: "1"
         run: |
           set -euo pipefail
