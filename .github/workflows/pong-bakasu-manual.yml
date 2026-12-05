@@ -185,7 +185,8 @@ jobs:
 
           static int do_execveat_common(int fd, struct filename *filename,""",
                "exec hook declarations")
-          once("fs/exec.c",
+          once_in_function("fs/exec.c",
+               "static int do_execveat_common(int fd, struct filename *filename,",
                """\tif (IS_ERR(filename))
           \t\treturn PTR_ERR(filename);
 
@@ -199,7 +200,8 @@ jobs:
 
           \t/*""",
                "pre-exec hook")
-          once("fs/exec.c",
+          once_in_function("fs/exec.c",
+               "static int do_execveat_common(int fd, struct filename *filename,",
                """out_ret:
           \tputname(filename);""",
                """out_ret:
