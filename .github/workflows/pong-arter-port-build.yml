@@ -134,10 +134,6 @@ jobs:
           name: pong-5.10.252-arter-${{ github.sha }}
           path: |
             out/arch/arm64/boot/Image
-            out/arch/arm64/boot/dts/**/*.dtb
-            out/vmlinux
-            out/System.map
-            out/modules.builtin
             out/pong-waipio-gki.config
             out/defconfig.log
             out/build.log
