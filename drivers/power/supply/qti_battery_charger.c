@@ -3585,7 +3585,51 @@ static ssize_t nt_chg_data_store(struct class *c, struct class_attribute *attr,
 			rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
 				NT_CHG_PARAM, param_temp[5]);
 			rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
-				NT_CHG_PARAM, p/*
+				NT_CHG_PARAM, param_temp[6]);
+			rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
+				NT_CHG_PARAM, param_temp[7]);
+		}
+	} else {
+		pr_err("nt_chg_data_store failed\n");
+	}
+	return count;
+}
+
+static ssize_t nt_chg_data_show(struct class *c, struct class_attribute *attr,
+				char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d %d %d %d %d %d %d %d %d %d\n",param[0],param[1],param[2],param[3],param[4],param[5],param[6],param[7],param[8],param[9]);
+}
+static CLASS_ATTR_RW(nt_chg_data);
+static ssize_t charge_power_show(struct class *c, struct class_attribute *attr,
+				char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
+	read_property_id(bcdev, pst, USB_CHARGE_POWER);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", pst->prop[USB_CHARGE_POWER]);
+}
+static CLASS_ATTR_RO(charge_power);
+static ssize_t nt_abnormal_status_show(struct class *c, struct class_attribute *attr,
+				char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	return scnprintf(buf, PAGE_SIZE, "%d\n",bcdev->nt_abnormal_status_val);
+}
+static CLASS_ATTR_RO(nt_abnormal_status);
+static ssize_t charge_exist_pump_show(struct class *c, struct class_attribute *attr,
+				char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
+	read_property_id(bcdev, pst, USB_EXIST_CHARGE_PUMP);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", pst->prop[USB_EXIST_CHARGE_PUMP]);
+}
+static CLASS_ATTR_RO(charge_exist_pump);
+/*
  * The user would be running on root to change this sysfs node.
  * Additionally check for vendor HAL name so that it can't be confused
  * when it also happens to run with root.
@@ -3634,59 +3678,6 @@ static ssize_t scenario_fcc_show(struct class *c, struct class_attribute *attr,
 	}
 
 	return scnprintf(buf, PAGE_SIZE, "%d\n", val);
-}
-static CLASS_ATTR_RW(scenario_fcc);t_abnormal_status_show(struct class *c, struct class_attribute *attr,
-				char *buf)
-{
-	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
-						battery_class);
-	return scnprintf(buf, PAGE_SIZE, "%d\n",bcdev->nt_abnormal_status_val);
-}
-static CLASS_ATTR_RO(nt_abnormal_status);
-static ssize_t charge_exist_pump_show(struct class *c, struct class_attribute *attr,
-				char *buf)
-{
-	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
-						battery_class);
-	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
-	read_property_id(bcdev, pst, USB_EXIST_CHARGE_PUMP);
-	return scnprintf(buf, PAGE_SIZE, "%d\n", pst->prop[USB_EXIST_CHARGE_PUMP]);
-}
-static CLASS_ATTR_RO(charge_exist_pump);
-static ssize_t scenario_fcc_store(struct class *c, struct class_attribute *attr,
-				const char *buf, size_t count)
-{
-	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
-						battery_class);
-	int rc;
-	u32 val;
-
-	if (kstrtou32(buf, 0, &val))
-		return -EINVAL;
-
-	pr_info("%s,val:%d", __func__, val);
-
-	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
-				USB_SCENARIO_FCC, val);
-	if (rc < 0)
-		return rc;
-
-	return count;
-}
-
-static ssize_t scenario_fcc_show(struct class *c, struct class_attribute *attr,
-				char *buf)
-{
-	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
-						battery_class);
-	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
-	int rc;
-
-	rc = read_property_id(bcdev, pst, USB_SCENARIO_FCC);
-	if (rc < 0)
-		return rc;
-
-	return scnprintf(buf, PAGE_SIZE, "%d\n", pst->prop[USB_SCENARIO_FCC]);
 }
 static CLASS_ATTR_RW(scenario_fcc);
 #endif
