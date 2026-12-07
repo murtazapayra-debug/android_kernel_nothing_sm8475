@@ -92,9 +92,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          make O=out ARCH=arm64 LLVM=-14 LLVM_IAS=1 gki_defconfig 2>&1 | tee out/defconfig.log
+          make O=out ARCH=arm64 LD=ld.lld-14 LLVM=-14 LLVM_IAS=1 gki_defconfig 2>&1 | tee out/defconfig.log
           scripts/kconfig/merge_config.sh -m -O out out/.config arch/arm64/configs/vendor/waipio_GKI.config 2>&1 | tee -a out/defconfig.log
-          make O=out ARCH=arm64 LLVM=-14 LLVM_IAS=1 olddefconfig 2>&1 | tee -a out/defconfig.log
+          make O=out ARCH=arm64 LD=ld.lld-14 LLVM=-14 LLVM_IAS=1 olddefconfig 2>&1 | tee -a out/defconfig.log
           cp out/.config out/pong-waipio-gki.config
           echo "Relevant enabled config:"
           grep -E '^(CONFIG_(MODULES|AWINIC_HAPTIC_HV|QTI_BATTERY_CHARGER|KSU|SUSFS)[A-Z0-9_]*=)' out/.config || true
