@@ -84,8 +84,14 @@ jobs:
           mkdir -p "${CCACHE_DIR}" out
           ccache --set-config=max_size="${CCACHE_MAXSIZE}"
           ccache --zero-stats
+          # Ubuntu installs versioned LLVM tools; this kernel invokes the unversioned names.
+          for tool in ar nm objcopy objdump strip; do
+            sudo ln -sf "$(command -v llvm-${tool}-14)" "/usr/local/bin/llvm-${tool}"
+          done
           clang-14 --version
           ld.lld-14 --version
+          llvm-ar --version
+          llvm-objdump --version
           ccache --show-config
 
       - name: Configure Pong Waipio GKI with vendor fragment
