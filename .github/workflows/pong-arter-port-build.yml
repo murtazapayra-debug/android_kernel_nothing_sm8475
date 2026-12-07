@@ -1,0 +1,140 @@
+name: Pong 5.10.252 BakaSU SUSFS Arter port build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - pong-5.10.252-bakasu-susfs-arter-port
+    paths:
+      - '.github/workflows/pong-arter-port-build.yml'
+      - 'drivers/power/supply/qti_battery_charger.c'
+      - 'drivers/misc/haptic_hv/haptic_hv.c'
+      - 'drivers/misc/haptic_hv/haptic_hv.h'
+      - 'drivers/misc/haptic_hv/Makefile'
+      - 'arch/arm64/configs/gki_defconfig'
+      - 'arch/arm64/configs/vendor/waipio_GKI.config'
+      - 'drivers/kernelsu/**'
+      - 'fs/**'
+      - 'include/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pong-arter-port-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Pong 5.10.252 BakaSU SUSFS Arter port
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      O: out
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 5G
+
+    steps:
+      - name: Checkout the exact feature branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Verify branch and kernel baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Branch: ${GITHUB_REF_NAME}"
+          echo "Commit: ${GITHUB_SHA}"
+          test "${GITHUB_REF_NAME}" = "pong-5.10.252-bakasu-susfs-arter-port"
+          version="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v "." p "." s}' Makefile)"
+          echo "Kernel version: ${version}"
+          test "${version}" = "5.10.252"
+          test -s drivers/power/supply/qti_battery_charger.c
+          test -s drivers/misc/haptic_hv/haptic_hv.c
+          test -s drivers/misc/haptic_hv/haptic_hv.h
+          grep -q 'fcc_user_limit_ma' drivers/power/supply/qti_battery_charger.c
+          grep -q 'custom_gain' drivers/misc/haptic_hv/haptic_hv.c
+          grep -q 'custom_gain' drivers/misc/haptic_hv/haptic_hv.h
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache clang-14 lld-14 llvm-14 \
+            flex libelf-dev libssl-dev libncurses-dev libncurses5-dev python3 python-is-python3 \
+            device-tree-compiler dwarves rsync
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: pong-5.10.252-arter-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            pong-5.10.252-arter-${{ runner.os }}-${{ github.ref_name }}-
+
+      - name: Configure ccache and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${CCACHE_DIR}" out
+          ccache --set-config=max_size="${CCACHE_MAXSIZE}"
+          ccache --zero-stats
+          clang-14 --version
+          ld.lld-14 --version
+          ccache --show-config
+
+      - name: Configure Pong Waipio GKI with vendor fragment
+        shell: bash
+        run: |
+          set -euo pipefail
+          make O=out ARCH=arm64 LLVM=-14 LLVM_IAS=1 gki_defconfig 2>&1 | tee out/defconfig.log
+          scripts/kconfig/merge_config.sh -m -O out out/.config arch/arm64/configs/vendor/waipio_GKI.config 2>&1 | tee -a out/defconfig.log
+          make O=out ARCH=arm64 LLVM=-14 LLVM_IAS=1 olddefconfig 2>&1 | tee -a out/defconfig.log
+          cp out/.config out/pong-waipio-gki.config
+          echo "Relevant enabled config:"
+          grep -E '^(CONFIG_(MODULES|AWINIC_HAPTIC_HV|QTI_BATTERY_CHARGER|KSU|SUSFS)[A-Z0-9_]*=)' out/.config || true
+
+      - name: Compile kernel Image, modules, and DTBs
+        shell: bash
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" O=out ARCH=arm64 SUBARCH=arm64 \
+            CC="ccache clang-14" LD=ld.lld-14 LLVM=-14 LLVM_IAS=1 \
+            HOSTCC=clang-14 HOSTCXX=clang++-14 \
+            Image modules dtbs V=1 2>&1 | tee out/build.log
+
+      - name: Validate build outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s out/arch/arm64/boot/Image
+          test -s out/vmlinux
+          test -s out/System.map
+          test -s out/modules.builtin
+          find out/arch/arm64/boot/dts -type f -name '*.dtb' -print -quit | grep -q .
+          file out/arch/arm64/boot/Image
+          sha256sum out/arch/arm64/boot/Image | tee out/Image.sha256
+          ccache --show-stats | tee out/ccache-stats.txt
+
+      - name: Upload build logs and artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pong-5.10.252-arter-${{ github.sha }}
+          path: |
+            out/arch/arm64/boot/Image
+            out/arch/arm64/boot/dts/**/*.dtb
+            out/vmlinux
+            out/System.map
+            out/modules.builtin
+            out/pong-waipio-gki.config
+            out/defconfig.log
+            out/build.log
+            out/ccache-stats.txt
+            out/Image.sha256
+          if-no-files-found: warn
+          retention-days: 14
